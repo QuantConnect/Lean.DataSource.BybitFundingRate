@@ -38,12 +38,16 @@ public class BybitFundingRateDownloader : IDisposable
     private const string BybitApiEndpoint = "https://api.bybit.com";
     private const int FundingHistoryPageSize = 200;
     private const int MaxDownloadAttempts = 3;
+    private const int BybitServerTimeoutReturnCode = 10000;
     private const int BybitRateLimitReturnCode = 10006;
+    private const int BybitServerErrorReturnCode = 10016;
 
     private const string PerpUsdtSymbol = "PERPUSDT";
     private const string UsdcUsdtSymbol = "USDCUSDT";
     private const string LinearCategory = "linear";
 
+    // USDCUSDT began funding settlements at 2022-06-28 16:00:00 UTC
+    private static readonly DateTime UsdcUsdtStartTime = new(2022, 6, 28, 16, 0, 0);
     // PERPUSDT traded from 2023-09-06 00:00:00 UTC until delisting at 2025-11-26 08:00:00 UTC
     private static readonly DateTime PerpUsdtStartTime = new(2023, 9, 6, 0, 0, 0);
     private static readonly DateTime PerpUsdtEndTime = new(2025, 11, 26, 8, 0, 0);
@@ -146,36 +150,146 @@ public class BybitFundingRateDownloader : IDisposable
     {
         var reconstructed = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var (reconstructUsdcUsdt, reconstructPerpUsdt, endTime) = GetMixedHistoryRepairPlan(existingFolder, deploymentDate);
+        if (!reconstructUsdcUsdt && !reconstructPerpUsdt)
+        {
+            return reconstructed;
+        }
 
+        var historicalCutoff = endTime < PerpUsdtEndTime ? endTime : PerpUsdtEndTime;
+        var expectedHistoricalGridEnd = new DateTime(
+            historicalCutoff.Year, historicalCutoff.Month, historicalCutoff.Day, (historicalCutoff.Hour / 8) * 8, 0, 0);
+
+        Dictionary<DateTime, decimal> usdcRates = null;
         if (reconstructUsdcUsdt)
         {
             Log.Trace($"BybitFundingRateDownloader.ReconstructMixedPerpUsdcHistories(): Reconstructing {UsdcUsdtSymbol} history through {endTime.ToStringInvariant("yyyy-MM-dd HH:mm:ss")} UTC");
-            var usdcRates = DownloadFundingHistory(client, UsdcUsdtSymbol, LinearCategory, endTime, rateGate, retryBaseDelay);
-            if (usdcRates.Count == 0)
-            {
-                throw new InvalidOperationException(
-                    $"BybitFundingRateDownloader.ReconstructMixedPerpUsdcHistories(): downloaded 0 rows for {UsdcUsdtSymbol}");
-            }
+            usdcRates = DownloadFundingHistory(client, UsdcUsdtSymbol, LinearCategory, endTime, rateGate, retryBaseDelay);
+            ratePerSymbol.TryGetValue(UsdcUsdtSymbol, out var fetchedUsdcRates);
+            ValidateReconstructedHistory(
+                UsdcUsdtSymbol,
+                usdcRates,
+                UsdcUsdtStartTime,
+                expectedHistoricalGridEnd,
+                endTime,
+                Path.Combine(existingFolder, "usdcusdt.csv"),
+                ignoreNon8HourExistingDuringPerpLifetime: true,
+                fetchedUsdcRates);
+        }
 
+        Dictionary<DateTime, decimal> perpRates = null;
+        if (reconstructPerpUsdt)
+        {
+            Log.Trace($"BybitFundingRateDownloader.ReconstructMixedPerpUsdcHistories(): Reconstructing {PerpUsdtSymbol} history through {historicalCutoff.ToStringInvariant("yyyy-MM-dd HH:mm:ss")} UTC");
+            perpRates = DownloadFundingHistory(client, PerpUsdtSymbol, LinearCategory, historicalCutoff, rateGate, retryBaseDelay);
+            ratePerSymbol.TryGetValue(PerpUsdtSymbol, out var fetchedPerpRates);
+            ValidateReconstructedHistory(
+                PerpUsdtSymbol,
+                perpRates,
+                PerpUsdtStartTime,
+                expectedHistoricalGridEnd,
+                historicalCutoff,
+                Path.Combine(existingFolder, "perpusdt.csv"),
+                ignoreNon8HourExistingDuringPerpLifetime: false,
+                fetchedPerpRates);
+        }
+
+        if (usdcRates != null)
+        {
             ratePerSymbol[UsdcUsdtSymbol] = usdcRates;
             reconstructed.Add(UsdcUsdtSymbol);
         }
 
-        if (reconstructPerpUsdt)
+        if (perpRates != null)
         {
-            Log.Trace($"BybitFundingRateDownloader.ReconstructMixedPerpUsdcHistories(): Reconstructing {PerpUsdtSymbol} history through {endTime.ToStringInvariant("yyyy-MM-dd HH:mm:ss")} UTC");
-            var perpRates = DownloadFundingHistory(client, PerpUsdtSymbol, LinearCategory, endTime, rateGate, retryBaseDelay);
-            if (perpRates.Count == 0)
-            {
-                throw new InvalidOperationException(
-                    $"BybitFundingRateDownloader.ReconstructMixedPerpUsdcHistories(): downloaded 0 rows for {PerpUsdtSymbol}");
-            }
-
             ratePerSymbol[PerpUsdtSymbol] = perpRates;
             reconstructed.Add(PerpUsdtSymbol);
         }
 
         return reconstructed;
+    }
+
+    private static void ValidateReconstructedHistory(
+        string symbol,
+        Dictionary<DateTime, decimal> downloaded,
+        DateTime expectedStart,
+        DateTime expectedHistoricalGridEnd,
+        DateTime maxAllowedTime,
+        string existingFilePath,
+        bool ignoreNon8HourExistingDuringPerpLifetime,
+        Dictionary<DateTime, decimal> newlyFetched)
+    {
+        if (downloaded.Count == 0)
+        {
+            throw new InvalidOperationException(
+                $"BybitFundingRateDownloader.ValidateReconstructedHistory(): downloaded 0 rows for {symbol}");
+        }
+
+        foreach (var time in downloaded.Keys)
+        {
+            if (time < expectedStart || time > maxAllowedTime)
+            {
+                throw new InvalidOperationException(
+                    $"BybitFundingRateDownloader.ValidateReconstructedHistory(): {symbol} contains out-of-range timestamp {time.ToStringInvariant("yyyy-MM-dd HH:mm:ss")} UTC");
+            }
+        }
+
+        for (var expected = expectedStart; expected <= expectedHistoricalGridEnd; expected = expected.AddHours(8))
+        {
+            if (!downloaded.ContainsKey(expected))
+            {
+                throw new InvalidOperationException(
+                    $"BybitFundingRateDownloader.ValidateReconstructedHistory(): {symbol} is missing expected settlement {expected.ToStringInvariant("yyyy-MM-dd HH:mm:ss")} UTC");
+            }
+        }
+
+        if (File.Exists(existingFilePath))
+        {
+            foreach (var line in File.ReadLines(existingFilePath))
+            {
+                if (string.IsNullOrEmpty(line))
+                {
+                    continue;
+                }
+
+                var commaIndex = line.IndexOf(',');
+                if (commaIndex <= 0)
+                {
+                    continue;
+                }
+
+                var time = DateTime.ParseExact(line[..commaIndex], "yyyyMMdd HH:mm:ss", CultureInfo.InvariantCulture,
+                    DateTimeStyles.None);
+                if (time < expectedStart || time > maxAllowedTime)
+                {
+                    continue;
+                }
+
+                if (ignoreNon8HourExistingDuringPerpLifetime &&
+                    time >= PerpUsdtStartTime && time <= PerpUsdtEndTime &&
+                    (time.Hour % 8 != 0 || time.Minute != 0 || time.Second != 0))
+                {
+                    continue;
+                }
+
+                if (!downloaded.ContainsKey(time))
+                {
+                    throw new InvalidOperationException(
+                        $"BybitFundingRateDownloader.ValidateReconstructedHistory(): {symbol} is missing existing settlement {time.ToStringInvariant("yyyy-MM-dd HH:mm:ss")} UTC");
+                }
+            }
+        }
+
+        if (newlyFetched != null)
+        {
+            foreach (var time in newlyFetched.Keys)
+            {
+                if (!downloaded.ContainsKey(time))
+                {
+                    throw new InvalidOperationException(
+                        $"BybitFundingRateDownloader.ValidateReconstructedHistory(): {symbol} is missing newly fetched settlement {time.ToStringInvariant("yyyy-MM-dd HH:mm:ss")} UTC");
+                }
+            }
+        }
     }
 
     /// <summary>
@@ -202,21 +316,35 @@ public class BybitFundingRateDownloader : IDisposable
             return (false, false, default);
         }
 
+        var perpPath = Path.Combine(existingFolder, "perpusdt.csv");
+        var perpExists = TryInspectFundingFile(perpPath, out var perpMin, out var perpMax, out _);
+
         var effectiveEnd = deploymentDate.Value.Date.AddDays(1);
         if (usdcMax > effectiveEnd)
         {
             effectiveEnd = usdcMax;
         }
+        if (perpExists && perpMax <= PerpUsdtEndTime && perpMax > effectiveEnd)
+        {
+            effectiveEnd = perpMax;
+        }
 
-        var perpPath = Path.Combine(existingFolder, "perpusdt.csv");
-        var perpExists = TryInspectFundingFile(perpPath, out var perpMin, out var perpMax, out _);
-        var perpNeedsRepair = !perpExists || perpMin < PerpUsdtStartTime || perpMax > PerpUsdtEndTime;
-        var reconstructPerp = perpNeedsRepair && effectiveEnd >= PerpUsdtEndTime;
+        var perpCutoff = effectiveEnd < PerpUsdtEndTime ? effectiveEnd : PerpUsdtEndTime;
+        var expectedPerpLatest = new DateTime(
+            perpCutoff.Year, perpCutoff.Month, perpCutoff.Day, (perpCutoff.Hour / 8) * 8, 0, 0);
 
-        var usdcMissingPrePerpHistory = usdcMin >= PerpUsdtStartTime && usdcMin <= PerpUsdtEndTime;
-        var reconstructUsdc = usdcMissingPrePerpHistory || usdcHasNon8HourRowDuringPerpLifetime || reconstructPerp;
+        var perpMissingOrCorrupted = !perpExists || perpMin != PerpUsdtStartTime || perpMax > PerpUsdtEndTime;
+        var perpNeedsExtension = perpExists && perpMax < expectedPerpLatest;
+        var reconstructPerp = perpMissingOrCorrupted || perpNeedsExtension;
 
-        return (reconstructUsdc, reconstructPerp, effectiveEnd);
+        var reconstructUsdc = usdcMin != UsdcUsdtStartTime
+            || usdcHasNon8HourRowDuringPerpLifetime
+            || perpMissingOrCorrupted
+            || (perpNeedsExtension && usdcMax > perpMax);
+
+        return reconstructUsdc || reconstructPerp
+            ? (reconstructUsdc, reconstructPerp, effectiveEnd)
+            : (false, false, default);
     }
 
     /// <summary>
@@ -262,8 +390,9 @@ public class BybitFundingRateDownloader : IDisposable
                             lastFailure = $"retCode={response.ReturnCode} ({response.ReturnMessage}), list={listState}";
                         }
 
-                        // Non-rate-limit Bybit business errors (e.g. invalid symbol) will not succeed on retry
-                        if (response != null && response.ReturnCode != 0 && response.ReturnCode != BybitRateLimitReturnCode)
+                        // Retry only transient Bybit errors (server timeout, rate limit, server error)
+                        if (response != null && response.ReturnCode != 0 &&
+                            response.ReturnCode is not (BybitServerTimeoutReturnCode or BybitRateLimitReturnCode or BybitServerErrorReturnCode))
                         {
                             break;
                         }
@@ -274,8 +403,8 @@ public class BybitFundingRateDownloader : IDisposable
                             ? $"HTTP status {(int)statusCode.Value}"
                             : "HTTP request failed";
 
-                        var rateLimited = statusCode == HttpStatusCode.TooManyRequests;
-                        if (!rateLimited && statusCode is >= HttpStatusCode.BadRequest and < HttpStatusCode.InternalServerError)
+                        var isTransientClientError = statusCode is HttpStatusCode.RequestTimeout or HttpStatusCode.TooManyRequests;
+                        if (!isTransientClientError && statusCode is >= HttpStatusCode.BadRequest and < HttpStatusCode.InternalServerError)
                         {
                             break;
                         }

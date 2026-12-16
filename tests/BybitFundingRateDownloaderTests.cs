@@ -371,20 +371,35 @@ namespace QuantConnect.DataProcessing.Tests
         }
 
         [Test]
-        public void RepairPlanDefersPerpReconstructionWhenEffectiveEndPrecedesPerpDelisting()
+        public void RepairPlanReconstructsBothOnHistoricalReplayWithOrWithoutPrePerpRows()
         {
-            File.WriteAllLines(Path.Combine(_folder, "existing", "usdcusdt.csv"), new[]
+            var existing = Path.Combine(_folder, "existing");
+
+            // Legacy mixed file starting at PERPUSDT launch
+            File.WriteAllLines(Path.Combine(existing, "usdcusdt.csv"), new[]
             {
                 "20230906 00:00:00,0.0001",
-                "20240101 16:00:00,0.0001"
+                "20230906 16:00:00,0.00005039",
+                "20240103 00:00:00,0.0001"
             });
 
-            var plan = BybitFundingRateDownloader.GetMixedHistoryRepairPlan(
-                Path.Combine(_folder, "existing"), new DateTime(2024, 1, 2));
+            var withoutPrePerp = BybitFundingRateDownloader.GetMixedHistoryRepairPlan(existing, new DateTime(2024, 1, 2));
+            Assert.IsTrue(withoutPrePerp.ReconstructUsdcUsdt);
+            Assert.IsTrue(withoutPrePerp.ReconstructPerpUsdt);
+            Assert.AreEqual(new DateTime(2024, 1, 3, 0, 0, 0), withoutPrePerp.EndTime);
 
-            Assert.IsTrue(plan.ReconstructUsdcUsdt);
-            Assert.IsFalse(plan.ReconstructPerpUsdt);
-            Assert.AreEqual(new DateTime(2024, 1, 3, 0, 0, 0), plan.EndTime);
+            // Pre-September 2023 USDCUSDT rows present too, all overlapping rows on 8-hour grid, PERPUSDT missing
+            File.WriteAllLines(Path.Combine(existing, "usdcusdt.csv"), new[]
+            {
+                "20220628 16:00:00,0.0001",
+                "20230906 16:00:00,0.00005039",
+                "20240103 00:00:00,0.0001"
+            });
+
+            var withPrePerp = BybitFundingRateDownloader.GetMixedHistoryRepairPlan(existing, new DateTime(2024, 1, 2));
+            Assert.IsTrue(withPrePerp.ReconstructUsdcUsdt);
+            Assert.IsTrue(withPrePerp.ReconstructPerpUsdt);
+            Assert.AreEqual(new DateTime(2024, 1, 3, 0, 0, 0), withPrePerp.EndTime);
         }
 
         [Test]
@@ -441,8 +456,13 @@ namespace QuantConnect.DataProcessing.Tests
             }
         }
 
-        [Test]
-        public void DownloadFundingHistoryRetriesTransientHttpAndBybitRateLimitErrors()
+        [TestCase(HttpStatusCode.ServiceUnavailable, null)]
+        [TestCase(HttpStatusCode.RequestTimeout, null)]
+        [TestCase(HttpStatusCode.TooManyRequests, null)]
+        [TestCase(HttpStatusCode.OK, 10000)]
+        [TestCase(HttpStatusCode.OK, 10006)]
+        [TestCase(HttpStatusCode.OK, 10016)]
+        public void DownloadFundingHistoryRetriesTransientHttpAndBybitErrors(HttpStatusCode failureStatus, int? bybitReturnCode)
         {
             var attempts = 0;
             var timestamp = (long)Time.DateTimeToUnixTimeStampMilliseconds(new DateTime(2023, 9, 6, 16, 0, 0));
@@ -452,15 +472,17 @@ namespace QuantConnect.DataProcessing.Tests
                 attempts++;
                 if (attempts == 1)
                 {
-                    return new HttpResponseMessage(HttpStatusCode.ServiceUnavailable);
-                }
-                if (attempts == 2)
-                {
-                    return new HttpResponseMessage(HttpStatusCode.OK)
+                    if (bybitReturnCode.HasValue)
                     {
-                        Content = new StringContent("{\"retCode\":10006,\"retMsg\":\"Too many visits\",\"result\":{}}",
-                            Encoding.UTF8, "application/json")
-                    };
+                        return new HttpResponseMessage(HttpStatusCode.OK)
+                        {
+                            Content = new StringContent(
+                                $"{{\"retCode\":{bybitReturnCode.Value},\"retMsg\":\"Transient error\",\"result\":{{}}}}",
+                                Encoding.UTF8, "application/json")
+                        };
+                    }
+
+                    return new HttpResponseMessage(failureStatus);
                 }
 
                 return JsonResponse(new[]
@@ -477,7 +499,7 @@ namespace QuantConnect.DataProcessing.Tests
             var downloaded = BybitFundingRateDownloader.DownloadFundingHistory(
                 client, "USDCUSDT", "linear", new DateTime(2023, 9, 7, 0, 0, 0), retryBaseDelay: TimeSpan.Zero);
 
-            Assert.AreEqual(3, attempts);
+            Assert.AreEqual(2, attempts);
             Assert.AreEqual(1, downloaded.Count);
             Assert.AreEqual(0.00013624m, downloaded[new DateTime(2023, 9, 6, 16, 0, 0)]);
         }
@@ -500,6 +522,19 @@ namespace QuantConnect.DataProcessing.Tests
                     BybitFundingRateDownloader.DownloadFundingHistory(
                         client, "USDCUSDT", "linear", new DateTime(2023, 9, 7, 0, 0, 0), retryBaseDelay: TimeSpan.Zero));
                 Assert.AreEqual(1, nonRetryableCalls);
+            }
+
+            var badRequestCalls = 0;
+            using (var client = new HttpClient(new StubHttpMessageHandler(_ =>
+            {
+                badRequestCalls++;
+                return new HttpResponseMessage(HttpStatusCode.BadRequest);
+            })))
+            {
+                Assert.Throws<InvalidOperationException>(() =>
+                    BybitFundingRateDownloader.DownloadFundingHistory(
+                        client, "USDCUSDT", "linear", new DateTime(2023, 9, 7, 0, 0, 0), retryBaseDelay: TimeSpan.Zero));
+                Assert.AreEqual(1, badRequestCalls);
             }
 
             var timestamp = (long)Time.DateTimeToUnixTimeStampMilliseconds(new DateTime(2023, 9, 6, 16, 0, 0));
@@ -551,45 +586,9 @@ namespace QuantConnect.DataProcessing.Tests
                 "20261215 16:00:00,-0.00011238"
             });
 
-            var bybitRows = new Dictionary<string, (DateTime Time, decimal Rate)[]>
-            {
-                ["USDCUSDT"] = new[]
-                {
-                    (new DateTime(2022, 6, 28, 16, 0, 0), 0.0001m),
-                    (new DateTime(2023, 3, 11, 17, 0, 0), -0.0012m),
-                    (new DateTime(2023, 9, 6, 16, 0, 0), 0.00013624m),
-                    (new DateTime(2026, 12, 16, 0, 0, 0), 0.0001m)
-                },
-                ["PERPUSDT"] = new[]
-                {
-                    (new DateTime(2023, 9, 6, 0, 0, 0), 0.0001m),
-                    (new DateTime(2023, 9, 6, 16, 0, 0), 0.00005039m),
-                    (new DateTime(2025, 1, 15, 12, 0, 0), 0.00005m),
-                    (new DateTime(2025, 11, 26, 8, 0, 0), -0.0002m)
-                }
-            };
-
+            var bybitRows = BuildCompleteStubHistories(new DateTime(2026, 12, 16, 0, 0, 0));
             var requestCount = 0;
-            using var client = new HttpClient(new StubHttpMessageHandler(request =>
-            {
-                requestCount++;
-                var query = ParseQuery(request.RequestUri.Query);
-                var symbol = query["symbol"];
-                var endMs = long.Parse(query["endTime"], CultureInfo.InvariantCulture);
-
-                var page = bybitRows[symbol]
-                    .Where(r => (long)Time.DateTimeToUnixTimeStampMilliseconds(r.Time) <= endMs)
-                    .OrderByDescending(r => r.Time)
-                    .Select(r => new BybitFundingRateDownloader.BybitFundingRate
-                    {
-                        Symbol = symbol,
-                        FundingRate = r.Rate.ToString(CultureInfo.InvariantCulture),
-                        FundingRateTimestamp = ((long)Time.DateTimeToUnixTimeStampMilliseconds(r.Time)).ToString(CultureInfo.InvariantCulture)
-                    })
-                    .ToArray();
-
-                return JsonResponse(page);
-            }));
+            using var client = CreatePagedBybitClient(bybitRows, (_, _) => requestCount++);
 
             // Pass 1: daily run sees corrupted usdcusdt.csv and missing perpusdt.csv
             var ratePerSymbol = new Dictionary<string, Dictionary<DateTime, decimal>>
@@ -599,7 +598,7 @@ namespace QuantConnect.DataProcessing.Tests
             var reconstructed = BybitFundingRateDownloader.ReconstructMixedPerpUsdcHistories(
                 client, existing, new DateTime(2026, 12, 15), ratePerSymbol, retryBaseDelay: TimeSpan.Zero);
 
-            Assert.AreEqual(2, requestCount);
+            Assert.Greater(requestCount, 0);
             CollectionAssert.AreEquivalent(new[] { "USDCUSDT", "PERPUSDT" }, reconstructed);
 
             foreach (var kvp in ratePerSymbol)
@@ -608,21 +607,19 @@ namespace QuantConnect.DataProcessing.Tests
                     mergeExisting: !reconstructed.Contains(kvp.Key));
             }
 
-            CollectionAssert.AreEqual(new[]
-            {
-                "20220628 16:00:00,0.0001",
-                "20230311 17:00:00,-0.0012",
-                "20230906 16:00:00,0.00013624",
-                "20261216 00:00:00,0.0001"
-            }, File.ReadAllLines(Path.Combine(output, "usdcusdt.csv")));
+            var usdcLines = File.ReadAllLines(Path.Combine(output, "usdcusdt.csv"));
+            Assert.AreEqual("20220628 16:00:00,0.0001", usdcLines.First());
+            Assert.AreEqual("20261216 00:00:00,0.0001", usdcLines.Last());
+            CollectionAssert.Contains(usdcLines, "20230311 17:00:00,-0.0012");
+            CollectionAssert.Contains(usdcLines, "20230906 16:00:00,0.00013624");
+            CollectionAssert.Contains(usdcLines, "20261215 16:00:00,-0.00011238");
+            CollectionAssert.DoesNotContain(usdcLines, "20250115 12:00:00,0.00005");
 
-            CollectionAssert.AreEqual(new[]
-            {
-                "20230906 00:00:00,0.0001",
-                "20230906 16:00:00,0.00005039",
-                "20250115 12:00:00,0.00005",
-                "20251126 08:00:00,-0.0002"
-            }, File.ReadAllLines(Path.Combine(output, "perpusdt.csv")));
+            var perpLines = File.ReadAllLines(Path.Combine(output, "perpusdt.csv"));
+            Assert.AreEqual("20230906 00:00:00,0.0001", perpLines.First());
+            Assert.AreEqual("20251126 08:00:00,-0.0002", perpLines.Last());
+            CollectionAssert.Contains(perpLines, "20230906 16:00:00,0.00005039");
+            CollectionAssert.Contains(perpLines, "20250115 12:00:00,0.00005");
 
             // Pass 2: next daily run against the repaired folder makes zero reconstruction requests
             requestCount = 0;
@@ -635,6 +632,251 @@ namespace QuantConnect.DataProcessing.Tests
 
             Assert.AreEqual(0, requestCount);
             Assert.IsEmpty(secondReconstructed);
+        }
+
+        [TestCase("USDCUSDT")]
+        [TestCase("PERPUSDT")]
+        public void ReconstructRejectsEarlyEmptyPageAndLeavesRatesUnchanged(string truncatedSymbol)
+        {
+            var existing = Path.Combine(_folder, "existing");
+            File.WriteAllLines(Path.Combine(existing, "usdcusdt.csv"), new[]
+            {
+                "20230906 00:00:00,0.0001",
+                "20230906 16:00:00,0.00005039",
+                "20261215 16:00:00,-0.00011238"
+            });
+
+            var bybitRows = BuildCompleteStubHistories(new DateTime(2026, 12, 16, 0, 0, 0));
+            var pageCountBySymbol = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+            using var client = new HttpClient(new StubHttpMessageHandler(request =>
+            {
+                var query = ParseQuery(request.RequestUri.Query);
+                var symbol = query["symbol"];
+                var endMs = long.Parse(query["endTime"], CultureInfo.InvariantCulture);
+
+                pageCountBySymbol.TryGetValue(symbol, out var pageNumber);
+                pageNumber++;
+                pageCountBySymbol[symbol] = pageNumber;
+
+                if (string.Equals(symbol, truncatedSymbol, StringComparison.OrdinalIgnoreCase) && pageNumber >= 2)
+                {
+                    return JsonResponse(Array.Empty<BybitFundingRateDownloader.BybitFundingRate>());
+                }
+
+                return PagedJsonResponse(symbol, bybitRows[symbol], endMs);
+            }));
+
+            var originalUsdc = new Dictionary<DateTime, decimal>
+            {
+                [new DateTime(2026, 12, 16, 0, 0, 0)] = 0.0001m
+            };
+            var ratePerSymbol = new Dictionary<string, Dictionary<DateTime, decimal>>
+            {
+                ["USDCUSDT"] = originalUsdc
+            };
+
+            Assert.Throws<InvalidOperationException>(() =>
+                BybitFundingRateDownloader.ReconstructMixedPerpUsdcHistories(
+                    client, existing, new DateTime(2026, 12, 15), ratePerSymbol, retryBaseDelay: TimeSpan.Zero));
+
+            Assert.AreSame(originalUsdc, ratePerSymbol["USDCUSDT"]);
+            Assert.IsFalse(ratePerSymbol.ContainsKey("PERPUSDT"));
+        }
+
+        [TestCase("USDCUSDT", "20261215 16:00:00")]
+        [TestCase("USDCUSDT", "20261216 00:00:00")]
+        [TestCase("PERPUSDT", "20251126 08:00:00")]
+        public void ReconstructRejectsMissingTailSettlementBeforeWriting(string symbolToOmit, string omittedTimestamp)
+        {
+            var existing = Path.Combine(_folder, "existing");
+            File.WriteAllLines(Path.Combine(existing, "usdcusdt.csv"), new[]
+            {
+                "20230906 00:00:00,0.0001",
+                "20230906 16:00:00,0.00005039",
+                "20261215 16:00:00,-0.00011238"
+            });
+
+            var omittedTime = DateTime.ParseExact(omittedTimestamp, "yyyyMMdd HH:mm:ss", CultureInfo.InvariantCulture);
+            var bybitRows = BuildCompleteStubHistories(new DateTime(2026, 12, 16, 0, 0, 0));
+            bybitRows[symbolToOmit] = bybitRows[symbolToOmit].Where(r => r.Time != omittedTime).ToArray();
+
+            using var client = CreatePagedBybitClient(bybitRows);
+            var originalUsdc = new Dictionary<DateTime, decimal>
+            {
+                [new DateTime(2026, 12, 16, 0, 0, 0)] = 0.0001m
+            };
+            var ratePerSymbol = new Dictionary<string, Dictionary<DateTime, decimal>>
+            {
+                ["USDCUSDT"] = originalUsdc
+            };
+
+            Assert.Throws<InvalidOperationException>(() =>
+                BybitFundingRateDownloader.ReconstructMixedPerpUsdcHistories(
+                    client, existing, new DateTime(2026, 12, 15), ratePerSymbol, retryBaseDelay: TimeSpan.Zero));
+
+            Assert.AreSame(originalUsdc, ratePerSymbol["USDCUSDT"]);
+            Assert.IsFalse(ratePerSymbol.ContainsKey("PERPUSDT"));
+        }
+
+        [Test]
+        [SetCulture("th-TH")]
+        public void HistoricalReplayRepairsBothContractsAndLaterCutoffsExtendPerpUsdt()
+        {
+            var existing = Path.Combine(_folder, "existing");
+            var output = Path.Combine(_folder, "output");
+
+            // Pre-Sep 2023 USDCUSDT rows already present, wrong 8-hour value at 2023-09-06 16:00, PERPUSDT missing
+            File.WriteAllLines(Path.Combine(existing, "usdcusdt.csv"), new[]
+            {
+                "20220628 16:00:00,0.0001",
+                "20230906 16:00:00,0.00005039",
+                "20240103 00:00:00,0.0001"
+            });
+
+            var bybitRows = BuildCompleteStubHistories(new DateTime(2026, 12, 17, 0, 0, 0));
+            var requestCount = 0;
+            using var client = CreatePagedBybitClient(bybitRows, (_, _) => requestCount++);
+
+            // Pass 1: 2024-01-02 replay reconstructs both USDCUSDT and PERPUSDT through 2024-01-03 00:00:00
+            var replayRates = new Dictionary<string, Dictionary<DateTime, decimal>>
+            {
+                ["USDCUSDT"] = new() { [new DateTime(2024, 1, 3, 0, 0, 0)] = 0.0001m }
+            };
+            var replayReconstructed = BybitFundingRateDownloader.ReconstructMixedPerpUsdcHistories(
+                client, existing, new DateTime(2024, 1, 2), replayRates, retryBaseDelay: TimeSpan.Zero);
+
+            CollectionAssert.AreEquivalent(new[] { "USDCUSDT", "PERPUSDT" }, replayReconstructed);
+            foreach (var kvp in replayRates)
+            {
+                BybitFundingRateDownloader.SaveContentToFile(output, existing, kvp.Key, kvp.Key, kvp.Value,
+                    mergeExisting: !replayReconstructed.Contains(kvp.Key));
+            }
+
+            var usdcAfterReplay = File.ReadAllLines(Path.Combine(output, "usdcusdt.csv"));
+            CollectionAssert.Contains(usdcAfterReplay, "20230906 16:00:00,0.00013624");
+            CollectionAssert.DoesNotContain(usdcAfterReplay, "20230906 16:00:00,0.00005039");
+
+            var perpAfterReplay = File.ReadAllLines(Path.Combine(output, "perpusdt.csv"));
+            Assert.AreEqual(358, perpAfterReplay.Length);
+            Assert.AreEqual("20230906 00:00:00,0.0001", perpAfterReplay.First());
+            Assert.AreEqual("20240103 00:00:00,0.0001", perpAfterReplay.Last());
+
+            // Same cutoff is idempotent
+            requestCount = 0;
+            var sameCutoff = BybitFundingRateDownloader.ReconstructMixedPerpUsdcHistories(
+                client, output, new DateTime(2024, 1, 2), new Dictionary<string, Dictionary<DateTime, decimal>>(),
+                retryBaseDelay: TimeSpan.Zero);
+            Assert.AreEqual(0, requestCount);
+            Assert.IsEmpty(sameCutoff);
+
+            // Pass 2: later cutoff during PERPUSDT's lifetime extends perpusdt.csv
+            var midRates = new Dictionary<string, Dictionary<DateTime, decimal>>
+            {
+                ["USDCUSDT"] = new() { [new DateTime(2024, 6, 2, 0, 0, 0)] = 0.0001m }
+            };
+            var midReconstructed = BybitFundingRateDownloader.ReconstructMixedPerpUsdcHistories(
+                client, output, new DateTime(2024, 6, 1), midRates, retryBaseDelay: TimeSpan.Zero);
+
+            CollectionAssert.AreEquivalent(new[] { "PERPUSDT" }, midReconstructed);
+            foreach (var kvp in midRates)
+            {
+                BybitFundingRateDownloader.SaveContentToFile(output, output, kvp.Key, kvp.Key, kvp.Value,
+                    mergeExisting: !midReconstructed.Contains(kvp.Key));
+            }
+
+            var perpAfterMid = File.ReadAllLines(Path.Combine(output, "perpusdt.csv"));
+            Assert.AreEqual("20240602 00:00:00,0.0001", perpAfterMid.Last());
+
+            // Pass 3: post-delisting cutoff extends perpusdt.csv to final delisting settlement
+            var finalRates = new Dictionary<string, Dictionary<DateTime, decimal>>
+            {
+                ["USDCUSDT"] = new() { [new DateTime(2026, 12, 16, 0, 0, 0)] = 0.0001m }
+            };
+            var finalReconstructed = BybitFundingRateDownloader.ReconstructMixedPerpUsdcHistories(
+                client, output, new DateTime(2026, 12, 15), finalRates, retryBaseDelay: TimeSpan.Zero);
+
+            CollectionAssert.AreEquivalent(new[] { "PERPUSDT" }, finalReconstructed);
+            foreach (var kvp in finalRates)
+            {
+                BybitFundingRateDownloader.SaveContentToFile(output, output, kvp.Key, kvp.Key, kvp.Value,
+                    mergeExisting: !finalReconstructed.Contains(kvp.Key));
+            }
+
+            var perpAfterFinal = File.ReadAllLines(Path.Combine(output, "perpusdt.csv"));
+            Assert.AreEqual("20251126 08:00:00,-0.0002", perpAfterFinal.Last());
+
+            // Pass 4: subsequent post-delisting run makes zero reconstruction requests
+            requestCount = 0;
+            var postFinal = BybitFundingRateDownloader.ReconstructMixedPerpUsdcHistories(
+                client, output, new DateTime(2026, 12, 16), new Dictionary<string, Dictionary<DateTime, decimal>>(),
+                retryBaseDelay: TimeSpan.Zero);
+            Assert.AreEqual(0, requestCount);
+            Assert.IsEmpty(postFinal);
+        }
+
+        private static Dictionary<string, (DateTime Time, decimal Rate)[]> BuildCompleteStubHistories(DateTime usdcEnd)
+        {
+            var usdc = new Dictionary<DateTime, decimal>();
+            for (var time = new DateTime(2022, 6, 28, 16, 0, 0); time <= usdcEnd; time = time.AddHours(8))
+            {
+                usdc[time] = 0.0001m;
+            }
+            usdc[new DateTime(2023, 3, 11, 17, 0, 0)] = -0.0012m;
+            usdc[new DateTime(2023, 9, 6, 16, 0, 0)] = 0.00013624m;
+            var dec15 = new DateTime(2026, 12, 15, 16, 0, 0);
+            if (dec15 <= usdcEnd)
+            {
+                usdc[dec15] = -0.00011238m;
+            }
+
+            var perp = new Dictionary<DateTime, decimal>();
+            for (var time = new DateTime(2023, 9, 6, 0, 0, 0); time <= new DateTime(2025, 11, 26, 8, 0, 0); time = time.AddHours(8))
+            {
+                perp[time] = 0.0001m;
+            }
+            perp[new DateTime(2023, 9, 6, 16, 0, 0)] = 0.00005039m;
+            perp[new DateTime(2025, 1, 15, 12, 0, 0)] = 0.00005m;
+            perp[new DateTime(2025, 11, 26, 8, 0, 0)] = -0.0002m;
+
+            return new Dictionary<string, (DateTime Time, decimal Rate)[]>(StringComparer.OrdinalIgnoreCase)
+            {
+                ["USDCUSDT"] = usdc.OrderBy(kvp => kvp.Key).Select(kvp => (kvp.Key, kvp.Value)).ToArray(),
+                ["PERPUSDT"] = perp.OrderBy(kvp => kvp.Key).Select(kvp => (kvp.Key, kvp.Value)).ToArray()
+            };
+        }
+
+        private static HttpClient CreatePagedBybitClient(
+            Dictionary<string, (DateTime Time, decimal Rate)[]> bybitRows,
+            Action<string, long> onRequest = null)
+        {
+            return new HttpClient(new StubHttpMessageHandler(request =>
+            {
+                var query = ParseQuery(request.RequestUri.Query);
+                var symbol = query["symbol"];
+                var endMs = long.Parse(query["endTime"], CultureInfo.InvariantCulture);
+                onRequest?.Invoke(symbol, endMs);
+                return PagedJsonResponse(symbol, bybitRows[symbol], endMs);
+            }));
+        }
+
+        private static HttpResponseMessage PagedJsonResponse(
+            string symbol,
+            (DateTime Time, decimal Rate)[] rows,
+            long endMs)
+        {
+            var page = rows
+                .Where(r => (long)Time.DateTimeToUnixTimeStampMilliseconds(r.Time) <= endMs)
+                .OrderByDescending(r => r.Time)
+                .Take(200)
+                .Select(r => new BybitFundingRateDownloader.BybitFundingRate
+                {
+                    Symbol = symbol,
+                    FundingRate = r.Rate.ToString(CultureInfo.InvariantCulture),
+                    FundingRateTimestamp = ((long)Time.DateTimeToUnixTimeStampMilliseconds(r.Time)).ToString(CultureInfo.InvariantCulture)
+                })
+                .ToArray();
+
+            return JsonResponse(page);
         }
 
         private static HttpResponseMessage JsonResponse(BybitFundingRateDownloader.BybitFundingRate[] list)
