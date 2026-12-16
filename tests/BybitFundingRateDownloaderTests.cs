@@ -400,6 +400,23 @@ namespace QuantConnect.DataProcessing.Tests
             Assert.IsTrue(withPrePerp.ReconstructUsdcUsdt);
             Assert.IsTrue(withPrePerp.ReconstructPerpUsdt);
             Assert.AreEqual(new DateTime(2024, 1, 3, 0, 0, 0), withPrePerp.EndTime);
+
+            // During PERPUSDT's four-hour schedule, a 12:00 UTC tail requires extending a perpusdt.csv ending at 08:00 UTC
+            File.WriteAllLines(Path.Combine(existing, "usdcusdt.csv"), new[]
+            {
+                "20220628 16:00:00,0.0001",
+                "20250115 12:00:00,0.00005"
+            });
+            File.WriteAllLines(Path.Combine(existing, "perpusdt.csv"), new[]
+            {
+                "20230906 00:00:00,0.0001",
+                "20250115 08:00:00,0.0001"
+            });
+
+            var fourHourExtension = BybitFundingRateDownloader.GetMixedHistoryRepairPlan(existing, new DateTime(2025, 1, 14));
+            Assert.IsTrue(fourHourExtension.ReconstructUsdcUsdt);
+            Assert.IsTrue(fourHourExtension.ReconstructPerpUsdt);
+            Assert.AreEqual(new DateTime(2025, 1, 15, 12, 0, 0), fourHourExtension.EndTime);
         }
 
         [Test]
@@ -608,6 +625,7 @@ namespace QuantConnect.DataProcessing.Tests
             }
 
             var usdcLines = File.ReadAllLines(Path.Combine(output, "usdcusdt.csv"));
+            Assert.AreEqual(5014, usdcLines.Length);
             Assert.AreEqual("20220628 16:00:00,0.0001", usdcLines.First());
             Assert.AreEqual("20261216 00:00:00,0.0001", usdcLines.Last());
             CollectionAssert.Contains(usdcLines, "20230311 17:00:00,-0.0012");
@@ -616,6 +634,7 @@ namespace QuantConnect.DataProcessing.Tests
             CollectionAssert.DoesNotContain(usdcLines, "20250115 12:00:00,0.00005");
 
             var perpLines = File.ReadAllLines(Path.Combine(output, "perpusdt.csv"));
+            Assert.AreEqual(3383, perpLines.Length);
             Assert.AreEqual("20230906 00:00:00,0.0001", perpLines.First());
             Assert.AreEqual("20251126 08:00:00,-0.0002", perpLines.Last());
             CollectionAssert.Contains(perpLines, "20230906 16:00:00,0.00005039");
@@ -693,6 +712,43 @@ namespace QuantConnect.DataProcessing.Tests
             {
                 "20230906 00:00:00,0.0001",
                 "20230906 16:00:00,0.00005039",
+                "20261215 16:00:00,-0.00011238"
+            });
+
+            var omittedTime = DateTime.ParseExact(omittedTimestamp, "yyyyMMdd HH:mm:ss", CultureInfo.InvariantCulture);
+            var bybitRows = BuildCompleteStubHistories(new DateTime(2026, 12, 16, 0, 0, 0));
+            bybitRows[symbolToOmit] = bybitRows[symbolToOmit].Where(r => r.Time != omittedTime).ToArray();
+
+            using var client = CreatePagedBybitClient(bybitRows);
+            var originalUsdc = new Dictionary<DateTime, decimal>
+            {
+                [new DateTime(2026, 12, 16, 0, 0, 0)] = 0.0001m
+            };
+            var ratePerSymbol = new Dictionary<string, Dictionary<DateTime, decimal>>
+            {
+                ["USDCUSDT"] = originalUsdc
+            };
+
+            Assert.Throws<InvalidOperationException>(() =>
+                BybitFundingRateDownloader.ReconstructMixedPerpUsdcHistories(
+                    client, existing, new DateTime(2026, 12, 15), ratePerSymbol, retryBaseDelay: TimeSpan.Zero));
+
+            Assert.AreSame(originalUsdc, ratePerSymbol["USDCUSDT"]);
+            Assert.IsFalse(ratePerSymbol.ContainsKey("PERPUSDT"));
+        }
+
+        [TestCase("USDCUSDT", "20230311 17:00:00")]
+        [TestCase("USDCUSDT", "20230317 07:00:00")]
+        [TestCase("PERPUSDT", "20250115 12:00:00")]
+        [TestCase("PERPUSDT", "20251126 04:00:00")]
+        public void ReconstructRejectsMissingInteriorSettlementBeforeWriting(string symbolToOmit, string omittedTimestamp)
+        {
+            var existing = Path.Combine(_folder, "existing");
+            File.WriteAllLines(Path.Combine(existing, "usdcusdt.csv"), new[]
+            {
+                "20230906 00:00:00,0.0001",
+                "20230906 16:00:00,0.00005039",
+                "20250115 12:00:00,0.00005",
                 "20261215 16:00:00,-0.00011238"
             });
 
@@ -803,6 +859,7 @@ namespace QuantConnect.DataProcessing.Tests
             }
 
             var perpAfterFinal = File.ReadAllLines(Path.Combine(output, "perpusdt.csv"));
+            Assert.AreEqual(3383, perpAfterFinal.Length);
             Assert.AreEqual("20251126 08:00:00,-0.0002", perpAfterFinal.Last());
 
             // Pass 4: subsequent post-delisting run makes zero reconstruction requests
@@ -817,9 +874,14 @@ namespace QuantConnect.DataProcessing.Tests
         private static Dictionary<string, (DateTime Time, decimal Rate)[]> BuildCompleteStubHistories(DateTime usdcEnd)
         {
             var usdc = new Dictionary<DateTime, decimal>();
-            for (var time = new DateTime(2022, 6, 28, 16, 0, 0); time <= usdcEnd; time = time.AddHours(8))
+            var usdcHourlyStart = new DateTime(2023, 3, 11, 16, 0, 0);
+            var usdcHourlyEnd = new DateTime(2023, 3, 17, 8, 0, 0);
+            var time = new DateTime(2022, 6, 28, 16, 0, 0);
+            while (time <= usdcEnd)
             {
                 usdc[time] = 0.0001m;
+                var stepHours = time >= usdcHourlyStart && time < usdcHourlyEnd ? 1 : 8;
+                time = time.AddHours(stepHours);
             }
             usdc[new DateTime(2023, 3, 11, 17, 0, 0)] = -0.0012m;
             usdc[new DateTime(2023, 9, 6, 16, 0, 0)] = 0.00013624m;
@@ -830,9 +892,14 @@ namespace QuantConnect.DataProcessing.Tests
             }
 
             var perp = new Dictionary<DateTime, decimal>();
-            for (var time = new DateTime(2023, 9, 6, 0, 0, 0); time <= new DateTime(2025, 11, 26, 8, 0, 0); time = time.AddHours(8))
+            var perpFourHourStart = new DateTime(2025, 1, 15, 8, 0, 0);
+            var perpEnd = new DateTime(2025, 11, 26, 8, 0, 0);
+            time = new DateTime(2023, 9, 6, 0, 0, 0);
+            while (time <= perpEnd)
             {
                 perp[time] = 0.0001m;
+                var stepHours = time >= perpFourHourStart && time < perpEnd ? 4 : 8;
+                time = time.AddHours(stepHours);
             }
             perp[new DateTime(2023, 9, 6, 16, 0, 0)] = 0.00005039m;
             perp[new DateTime(2025, 1, 15, 12, 0, 0)] = 0.00005m;

@@ -46,10 +46,13 @@ public class BybitFundingRateDownloader : IDisposable
     private const string UsdcUsdtSymbol = "USDCUSDT";
     private const string LinearCategory = "linear";
 
-    // USDCUSDT began funding settlements at 2022-06-28 16:00:00 UTC
+    // USDCUSDT began funding settlements at 2022-06-28 16:00:00 UTC and settled hourly during the March 2023 depeg
     private static readonly DateTime UsdcUsdtStartTime = new(2022, 6, 28, 16, 0, 0);
-    // PERPUSDT traded from 2023-09-06 00:00:00 UTC until delisting at 2025-11-26 08:00:00 UTC
+    private static readonly DateTime UsdcUsdtHourlyStartTime = new(2023, 3, 11, 16, 0, 0);
+    private static readonly DateTime UsdcUsdtHourlyEndTime = new(2023, 3, 17, 8, 0, 0);
+    // PERPUSDT traded from 2023-09-06 00:00:00 UTC until delisting at 2025-11-26 08:00:00 UTC (4-hourly from 2025-01-15 08:00:00 UTC)
     private static readonly DateTime PerpUsdtStartTime = new(2023, 9, 6, 0, 0, 0);
+    private static readonly DateTime PerpUsdtFourHourStartTime = new(2025, 1, 15, 8, 0, 0);
     private static readonly DateTime PerpUsdtEndTime = new(2025, 11, 26, 8, 0, 0);
 
     private static readonly JsonSerializerSettings SerializerSettings = new()
@@ -156,8 +159,6 @@ public class BybitFundingRateDownloader : IDisposable
         }
 
         var historicalCutoff = endTime < PerpUsdtEndTime ? endTime : PerpUsdtEndTime;
-        var expectedHistoricalGridEnd = new DateTime(
-            historicalCutoff.Year, historicalCutoff.Month, historicalCutoff.Day, (historicalCutoff.Hour / 8) * 8, 0, 0);
 
         Dictionary<DateTime, decimal> usdcRates = null;
         if (reconstructUsdcUsdt)
@@ -169,7 +170,10 @@ public class BybitFundingRateDownloader : IDisposable
                 UsdcUsdtSymbol,
                 usdcRates,
                 UsdcUsdtStartTime,
-                expectedHistoricalGridEnd,
+                UsdcUsdtHourlyStartTime,
+                UsdcUsdtHourlyEndTime,
+                finerIntervalHours: 1,
+                historicalCutoff,
                 endTime,
                 Path.Combine(existingFolder, "usdcusdt.csv"),
                 ignoreNon8HourExistingDuringPerpLifetime: true,
@@ -186,7 +190,10 @@ public class BybitFundingRateDownloader : IDisposable
                 PerpUsdtSymbol,
                 perpRates,
                 PerpUsdtStartTime,
-                expectedHistoricalGridEnd,
+                PerpUsdtFourHourStartTime,
+                PerpUsdtEndTime,
+                finerIntervalHours: 4,
+                historicalCutoff,
                 historicalCutoff,
                 Path.Combine(existingFolder, "perpusdt.csv"),
                 ignoreNon8HourExistingDuringPerpLifetime: false,
@@ -212,7 +219,10 @@ public class BybitFundingRateDownloader : IDisposable
         string symbol,
         Dictionary<DateTime, decimal> downloaded,
         DateTime expectedStart,
-        DateTime expectedHistoricalGridEnd,
+        DateTime finerIntervalStart,
+        DateTime finerIntervalEnd,
+        int finerIntervalHours,
+        DateTime historicalCutoff,
         DateTime maxAllowedTime,
         string existingFilePath,
         bool ignoreNon8HourExistingDuringPerpLifetime,
@@ -233,13 +243,19 @@ public class BybitFundingRateDownloader : IDisposable
             }
         }
 
-        for (var expected = expectedStart; expected <= expectedHistoricalGridEnd; expected = expected.AddHours(8))
+        var expected = expectedStart;
+        while (expected <= historicalCutoff)
         {
             if (!downloaded.ContainsKey(expected))
             {
                 throw new InvalidOperationException(
                     $"BybitFundingRateDownloader.ValidateReconstructedHistory(): {symbol} is missing expected settlement {expected.ToStringInvariant("yyyy-MM-dd HH:mm:ss")} UTC");
             }
+
+            var stepHours = expected >= finerIntervalStart && expected < finerIntervalEnd
+                ? finerIntervalHours
+                : 8;
+            expected = expected.AddHours(stepHours);
         }
 
         if (File.Exists(existingFilePath))
@@ -330,8 +346,9 @@ public class BybitFundingRateDownloader : IDisposable
         }
 
         var perpCutoff = effectiveEnd < PerpUsdtEndTime ? effectiveEnd : PerpUsdtEndTime;
+        var perpIntervalHours = perpCutoff >= PerpUsdtFourHourStartTime ? 4 : 8;
         var expectedPerpLatest = new DateTime(
-            perpCutoff.Year, perpCutoff.Month, perpCutoff.Day, (perpCutoff.Hour / 8) * 8, 0, 0);
+            perpCutoff.Year, perpCutoff.Month, perpCutoff.Day, (perpCutoff.Hour / perpIntervalHours) * perpIntervalHours, 0, 0);
 
         var perpMissingOrCorrupted = !perpExists || perpMin != PerpUsdtStartTime || perpMax > PerpUsdtEndTime;
         var perpNeedsExtension = perpExists && perpMax < expectedPerpLatest;
