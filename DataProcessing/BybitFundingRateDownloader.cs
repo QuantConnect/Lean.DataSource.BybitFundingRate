@@ -18,7 +18,9 @@ using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
 using System.Linq;
+using System.Net;
 using System.Net.Http;
+using System.Threading;
 using System.Threading.Tasks;
 using Newtonsoft.Json;
 using Newtonsoft.Json.Serialization;
@@ -34,6 +36,17 @@ namespace QuantConnect.DataProcessing;
 public class BybitFundingRateDownloader : IDisposable
 {
     private const string BybitApiEndpoint = "https://api.bybit.com";
+    private const int FundingHistoryPageSize = 200;
+    private const int MaxDownloadAttempts = 3;
+    private const int BybitRateLimitReturnCode = 10006;
+
+    private const string PerpUsdtSymbol = "PERPUSDT";
+    private const string UsdcUsdtSymbol = "USDCUSDT";
+    private const string LinearCategory = "linear";
+
+    // PERPUSDT traded from 2023-09-06 00:00:00 UTC until delisting at 2025-11-26 08:00:00 UTC
+    private static readonly DateTime PerpUsdtStartTime = new(2023, 9, 6, 0, 0, 0);
+    private static readonly DateTime PerpUsdtEndTime = new(2025, 11, 26, 8, 0, 0);
 
     private static readonly JsonSerializerSettings SerializerSettings = new()
     {
@@ -88,25 +101,301 @@ public class BybitFundingRateDownloader : IDisposable
             foreach (var apiFundingRate in GetData(date, client))
             {
                 var fundingTimestamp = long.Parse(apiFundingRate.FundingRateTimestamp, CultureInfo.InvariantCulture);
-                var fundingTime = Time.UnixMillisecondTimeStampToDateTime(fundingTimestamp);
                 if (!ratePerSymbol.TryGetValue(apiFundingRate.Symbol, out var dictionary))
                 {
                     ratePerSymbol[apiFundingRate.Symbol] = dictionary = new();
                 }
 
-                var key = new DateTime(fundingTime.Year, fundingTime.Month, fundingTime.Day, fundingTime.Hour,
-                    fundingTime.Minute, fundingTime.Second);
-                dictionary[key] = decimal.Parse(apiFundingRate.FundingRate, CultureInfo.InvariantCulture);
+                AddFundingRate(dictionary, apiFundingRate, fundingTimestamp);
             }
         }
+
+        var reconstructedSymbols = ReconstructMixedPerpUsdcHistories(
+            client, _existingInDataFolder, _deploymentDate, ratePerSymbol, _indexGate);
 
         foreach (var kvp in ratePerSymbol)
         {
             SaveContentToFile(_destinationFolder, _existingInDataFolder, kvp.Key,
-                GetLeanTicker(kvp.Key, _leanTickersByMarketTicker), kvp.Value);
+                GetLeanTicker(kvp.Key, _leanTickersByMarketTicker), kvp.Value,
+                mergeExisting: !reconstructedSymbols.Contains(kvp.Key));
         }
 
         return true;
+    }
+
+    private static void AddFundingRate(Dictionary<DateTime, decimal> dictionary, BybitFundingRate apiFundingRate,
+        long fundingTimestamp)
+    {
+        var fundingTime = Time.UnixMillisecondTimeStampToDateTime(fundingTimestamp);
+        var key = new DateTime(fundingTime.Year, fundingTime.Month, fundingTime.Day, fundingTime.Hour,
+            fundingTime.Minute, fundingTime.Second);
+        dictionary[key] = decimal.Parse(apiFundingRate.FundingRate, CultureInfo.InvariantCulture);
+    }
+
+    /// <summary>
+    /// Reconstructs the historical USDCUSDT and PERPUSDT funding rate series from Bybit when the
+    /// existing data carries the legacy mixed PERPUSDT/USDCUSDT history or on a full rebuild.
+    /// </summary>
+    internal static HashSet<string> ReconstructMixedPerpUsdcHistories(
+        HttpClient client,
+        string existingFolder,
+        DateTime? deploymentDate,
+        Dictionary<string, Dictionary<DateTime, decimal>> ratePerSymbol,
+        RateGate rateGate = null,
+        TimeSpan? retryBaseDelay = null)
+    {
+        var reconstructed = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var (reconstructUsdcUsdt, reconstructPerpUsdt, endTime) = GetMixedHistoryRepairPlan(existingFolder, deploymentDate);
+
+        if (reconstructUsdcUsdt)
+        {
+            Log.Trace($"BybitFundingRateDownloader.ReconstructMixedPerpUsdcHistories(): Reconstructing {UsdcUsdtSymbol} history through {endTime.ToStringInvariant("yyyy-MM-dd HH:mm:ss")} UTC");
+            var usdcRates = DownloadFundingHistory(client, UsdcUsdtSymbol, LinearCategory, endTime, rateGate, retryBaseDelay);
+            if (usdcRates.Count == 0)
+            {
+                throw new InvalidOperationException(
+                    $"BybitFundingRateDownloader.ReconstructMixedPerpUsdcHistories(): downloaded 0 rows for {UsdcUsdtSymbol}");
+            }
+
+            ratePerSymbol[UsdcUsdtSymbol] = usdcRates;
+            reconstructed.Add(UsdcUsdtSymbol);
+        }
+
+        if (reconstructPerpUsdt)
+        {
+            Log.Trace($"BybitFundingRateDownloader.ReconstructMixedPerpUsdcHistories(): Reconstructing {PerpUsdtSymbol} history through {endTime.ToStringInvariant("yyyy-MM-dd HH:mm:ss")} UTC");
+            var perpRates = DownloadFundingHistory(client, PerpUsdtSymbol, LinearCategory, endTime, rateGate, retryBaseDelay);
+            if (perpRates.Count == 0)
+            {
+                throw new InvalidOperationException(
+                    $"BybitFundingRateDownloader.ReconstructMixedPerpUsdcHistories(): downloaded 0 rows for {PerpUsdtSymbol}");
+            }
+
+            ratePerSymbol[PerpUsdtSymbol] = perpRates;
+            reconstructed.Add(PerpUsdtSymbol);
+        }
+
+        return reconstructed;
+    }
+
+    /// <summary>
+    /// Determines whether USDCUSDT and/or PERPUSDT must be reconstructed from Bybit's funding history
+    /// and the inclusive upper bound timestamp to reconstruct through.
+    /// </summary>
+    internal static (bool ReconstructUsdcUsdt, bool ReconstructPerpUsdt, DateTime EndTime) GetMixedHistoryRepairPlan(
+        string existingFolder, DateTime? deploymentDate)
+    {
+        if (!deploymentDate.HasValue)
+        {
+            return (true, true, DateTime.UtcNow.Date.AddDays(1));
+        }
+
+        var usdcPath = Path.Combine(existingFolder, "usdcusdt.csv");
+        if (!TryInspectFundingFile(usdcPath, out var usdcMin, out var usdcMax, out var usdcHasNon8HourRowDuringPerpLifetime))
+        {
+            return (false, false, default);
+        }
+
+        var overlapsPerpLifetime = usdcMin <= PerpUsdtEndTime && usdcMax >= PerpUsdtStartTime;
+        if (!overlapsPerpLifetime)
+        {
+            return (false, false, default);
+        }
+
+        var effectiveEnd = deploymentDate.Value.Date.AddDays(1);
+        if (usdcMax > effectiveEnd)
+        {
+            effectiveEnd = usdcMax;
+        }
+
+        var perpPath = Path.Combine(existingFolder, "perpusdt.csv");
+        var perpExists = TryInspectFundingFile(perpPath, out var perpMin, out var perpMax, out _);
+        var perpNeedsRepair = !perpExists || perpMin < PerpUsdtStartTime || perpMax > PerpUsdtEndTime;
+        var reconstructPerp = perpNeedsRepair && effectiveEnd >= PerpUsdtEndTime;
+
+        var usdcMissingPrePerpHistory = usdcMin >= PerpUsdtStartTime && usdcMin <= PerpUsdtEndTime;
+        var reconstructUsdc = usdcMissingPrePerpHistory || usdcHasNon8HourRowDuringPerpLifetime || reconstructPerp;
+
+        return (reconstructUsdc, reconstructPerp, effectiveEnd);
+    }
+
+    /// <summary>
+    /// Downloads the full funding rate history for a single Bybit symbol up through <paramref name="endTime"/> (inclusive)
+    /// by paging backward through Bybit's funding history endpoint.
+    /// </summary>
+    internal static Dictionary<DateTime, decimal> DownloadFundingHistory(HttpClient client, string symbol, string category,
+        DateTime endTime, RateGate rateGate = null, TimeSpan? retryBaseDelay = null)
+    {
+        var rates = new Dictionary<DateTime, decimal>();
+        var currentEndTime = (long)Time.DateTimeToUnixTimeStampMilliseconds(endTime);
+        var baseDelay = retryBaseDelay ?? TimeSpan.FromSeconds(1);
+
+        while (currentEndTime >= 0)
+        {
+            var url = $"{BybitApiEndpoint}/v5/market/funding/history?limit={FundingHistoryPageSize}&symbol={symbol}&endTime={currentEndTime}&category={category}";
+
+            BybitFundingRate[] page = null;
+            string lastFailure = null;
+            for (var attempt = 1; attempt <= MaxDownloadAttempts; attempt++)
+            {
+                rateGate?.WaitToProceed();
+
+                HttpStatusCode? statusCode = null;
+                try
+                {
+                    if (client.TryDownloadData<ByBitResponse<BybitListResult<BybitFundingRate>>>(
+                        url, out var response, out statusCode, settings: SerializerSettings))
+                    {
+                        if (response != null && response.ReturnCode == 0 && response.Result?.List != null)
+                        {
+                            page = response.Result.List;
+                            break;
+                        }
+
+                        if (response == null)
+                        {
+                            lastFailure = "empty response body";
+                        }
+                        else
+                        {
+                            var listState = response.Result?.List == null ? "null" : "present";
+                            lastFailure = $"retCode={response.ReturnCode} ({response.ReturnMessage}), list={listState}";
+                        }
+
+                        // Non-rate-limit Bybit business errors (e.g. invalid symbol) will not succeed on retry
+                        if (response != null && response.ReturnCode != 0 && response.ReturnCode != BybitRateLimitReturnCode)
+                        {
+                            break;
+                        }
+                    }
+                    else
+                    {
+                        lastFailure = statusCode.HasValue
+                            ? $"HTTP status {(int)statusCode.Value}"
+                            : "HTTP request failed";
+
+                        var rateLimited = statusCode == HttpStatusCode.TooManyRequests;
+                        if (!rateLimited && statusCode is >= HttpStatusCode.BadRequest and < HttpStatusCode.InternalServerError)
+                        {
+                            break;
+                        }
+                    }
+                }
+                catch (Exception err)
+                {
+                    lastFailure = err.Message;
+                    Log.Error($"BybitFundingRateDownloader.DownloadFundingHistory(): attempt {attempt} failed for {url}: {err.Message}");
+                }
+
+                if (attempt < MaxDownloadAttempts && baseDelay > TimeSpan.Zero)
+                {
+                    Thread.Sleep(TimeSpan.FromMilliseconds(baseDelay.TotalMilliseconds * attempt));
+                }
+            }
+
+            if (page == null)
+            {
+                throw new InvalidOperationException(
+                    $"BybitFundingRateDownloader.DownloadFundingHistory(): failed to download {url}: {lastFailure}");
+            }
+
+            if (page.Length == 0)
+            {
+                break;
+            }
+
+            var minTimestamp = long.MaxValue;
+            foreach (var item in page)
+            {
+                if (!string.Equals(item.Symbol, symbol, StringComparison.OrdinalIgnoreCase))
+                {
+                    throw new InvalidOperationException(
+                        $"BybitFundingRateDownloader.DownloadFundingHistory(): expected symbol {symbol}, received {item.Symbol}");
+                }
+
+                var fundingTimestamp = long.Parse(item.FundingRateTimestamp, CultureInfo.InvariantCulture);
+                if (fundingTimestamp < minTimestamp)
+                {
+                    minTimestamp = fundingTimestamp;
+                }
+
+                AddFundingRate(rates, item, fundingTimestamp);
+            }
+
+            if (page.Length < FundingHistoryPageSize || minTimestamp <= 0)
+            {
+                break;
+            }
+
+            var nextEndTime = minTimestamp - 1;
+            if (nextEndTime >= currentEndTime)
+            {
+                throw new InvalidOperationException(
+                    $"BybitFundingRateDownloader.DownloadFundingHistory(): pagination for {symbol} did not advance (currentEndTime={currentEndTime}, minTimestamp={minTimestamp})");
+            }
+
+            currentEndTime = nextEndTime;
+        }
+
+        return rates;
+    }
+
+    private static bool TryInspectFundingFile(string filePath, out DateTime minTime, out DateTime maxTime,
+        out bool hasNon8HourRowDuringPerpLifetime)
+    {
+        minTime = DateTime.MaxValue;
+        maxTime = DateTime.MinValue;
+        hasNon8HourRowDuringPerpLifetime = false;
+
+        if (!File.Exists(filePath))
+        {
+            return false;
+        }
+
+        var found = false;
+        foreach (var line in File.ReadLines(filePath))
+        {
+            if (string.IsNullOrEmpty(line))
+            {
+                continue;
+            }
+
+            var commaIndex = line.IndexOf(',');
+            if (commaIndex <= 0)
+            {
+                continue;
+            }
+
+            var time = DateTime.ParseExact(line[..commaIndex], "yyyyMMdd HH:mm:ss", CultureInfo.InvariantCulture,
+                DateTimeStyles.None);
+            if (!found)
+            {
+                minTime = time;
+                maxTime = time;
+                found = true;
+            }
+            else
+            {
+                if (time < minTime)
+                {
+                    minTime = time;
+                }
+                if (time > maxTime)
+                {
+                    maxTime = time;
+                }
+            }
+
+            // USDCUSDT only settled every 8 hours during PERPUSDT's lifetime (its March 2023 hourly
+            // settlements predated PERPUSDT), so any off-8h timestamp in that window is foreign
+            if (time >= PerpUsdtStartTime && time <= PerpUsdtEndTime &&
+                (time.Hour % 8 != 0 || time.Minute != 0 || time.Second != 0))
+            {
+                hasNon8HourRowDuringPerpLifetime = true;
+            }
+        }
+
+        return found;
     }
 
     /// <summary>
@@ -225,36 +514,45 @@ public class BybitFundingRateDownloader : IDisposable
     public static void SaveContentToFile(string destinationFolder, string existingFolder, string exchangeSymbol,
         string leanTicker, Dictionary<DateTime, decimal> contents)
     {
+        SaveContentToFile(destinationFolder, existingFolder, exchangeSymbol, leanTicker, contents, mergeExisting: true);
+    }
+
+    internal static void SaveContentToFile(string destinationFolder, string existingFolder, string exchangeSymbol,
+        string leanTicker, Dictionary<DateTime, decimal> contents, bool mergeExisting)
+    {
         var name = leanTicker.ToLowerInvariant();
         var finalPath = Path.Combine(destinationFolder, $"{name}.csv");
-        var existingPath = Path.Combine(existingFolder, $"{name}.csv");
-        if (!File.Exists(existingPath))
+        if (mergeExisting)
         {
-            existingPath = Path.Combine(existingFolder, $"{GetLegacyFileName(exchangeSymbol).ToLowerInvariant()}.csv");
-        }
-
-        if (File.Exists(existingPath))
-        {
-            foreach (var line in File.ReadAllLines(existingPath))
+            var existingPath = Path.Combine(existingFolder, $"{name}.csv");
+            if (!File.Exists(existingPath))
             {
-                if (string.IsNullOrEmpty(line))
-                {
-                    continue;
-                }
+                existingPath = Path.Combine(existingFolder, $"{GetLegacyFileName(exchangeSymbol).ToLowerInvariant()}.csv");
+            }
 
-                var parts = line.Split(',');
-                if (parts.Length == 1)
+            if (File.Exists(existingPath))
+            {
+                foreach (var line in File.ReadAllLines(existingPath))
                 {
-                    continue;
-                }
+                    if (string.IsNullOrEmpty(line))
+                    {
+                        continue;
+                    }
 
-                var time = DateTime.ParseExact(parts[0], "yyyyMMdd HH:mm:ss", CultureInfo.InvariantCulture,
-                    DateTimeStyles.None);
-                var rate = decimal.Parse(parts[1], NumberStyles.Any, CultureInfo.InvariantCulture);
-                if (!contents.ContainsKey(time))
-                {
-                    // use existing unless we have a new value
-                    contents[time] = rate;
+                    var parts = line.Split(',');
+                    if (parts.Length == 1)
+                    {
+                        continue;
+                    }
+
+                    var time = DateTime.ParseExact(parts[0], "yyyyMMdd HH:mm:ss", CultureInfo.InvariantCulture,
+                        DateTimeStyles.None);
+                    var rate = decimal.Parse(parts[1], NumberStyles.Any, CultureInfo.InvariantCulture);
+                    if (!contents.ContainsKey(time))
+                    {
+                        // use existing unless we have a new value
+                        contents[time] = rate;
+                    }
                 }
             }
         }
