@@ -25,3 +25,5 @@ jobs:
           # BuildDataProcessing
           dotnet build ./DataProcessing/DataProcessing.csproj /p:Configuration=Release /v:quiet /p:WarningLevel=1
 
+          # Run Tests
+          dotnet test ./tests/Tests.csproj /p:Configuration=Release /v:quiet /p:WarningLevel=1

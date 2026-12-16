@@ -23,6 +23,7 @@ using System.Threading.Tasks;
 using Newtonsoft.Json;
 using Newtonsoft.Json.Serialization;
 using QuantConnect.Logging;
+using QuantConnect.Securities;
 using QuantConnect.Util;
 
 namespace QuantConnect.DataProcessing;
@@ -50,6 +51,8 @@ public class BybitFundingRateDownloader : IDisposable
 
     private readonly BybitInstrumentInfo[] _perpetualFuturesExchangeInfos;
 
+    private readonly Dictionary<string, string> _leanTickersByMarketTicker;
+
     /// <summary>
     /// Creates a new instance of <see cref="BybitFundingRateDownloader"/>
     /// </summary>
@@ -62,6 +65,9 @@ public class BybitFundingRateDownloader : IDisposable
         _existingInDataFolder = Path.Combine(Globals.DataFolder, "cryptofuture", "bybit", "margin_interest");
 
         Directory.CreateDirectory(_destinationFolder);
+
+        _leanTickersByMarketTicker = LoadLeanTickersByMarketTicker(
+            Path.Combine(Globals.GetDataFolderPath("symbol-properties"), "symbol-properties-database.csv"));
 
         _perpetualFuturesExchangeInfos = GetExchangeInfo()
             .Where(x => x.ContractType.EndsWith("Perpetual", StringComparison.InvariantCultureIgnoreCase))
@@ -96,11 +102,70 @@ public class BybitFundingRateDownloader : IDisposable
 
         foreach (var kvp in ratePerSymbol)
         {
-            // USDC pairs have PERP in the name instead of USDC
-            SaveContentToFile(_destinationFolder, kvp.Key.Replace("PERP", "USDC"), kvp.Value);
+            SaveContentToFile(_destinationFolder, _existingInDataFolder, kvp.Key,
+                GetLeanTicker(kvp.Key, _leanTickersByMarketTicker), kvp.Value);
         }
 
         return true;
+    }
+
+    /// <summary>
+    /// Loads the Lean ticker of every Bybit crypto future keyed by its Bybit market ticker from the symbol properties database.
+    /// Without the database file, files keep the Bybit naming
+    /// </summary>
+    /// <param name="symbolPropertiesFile">Path of the symbol properties database csv file</param>
+    /// <returns>The Lean ticker keyed by the Bybit market ticker, empty when the file does not exist</returns>
+    public static Dictionary<string, string> LoadLeanTickersByMarketTicker(string symbolPropertiesFile)
+    {
+        if (!File.Exists(symbolPropertiesFile))
+        {
+            Log.Error($"BybitFundingRateDownloader.LoadLeanTickersByMarketTicker(): symbol properties database not found at {symbolPropertiesFile}. Files are saved under the Bybit symbol.");
+            return new Dictionary<string, string>();
+        }
+
+        return GetLeanTickersByMarketTicker(new FileSymbolPropertiesDatabase(symbolPropertiesFile).GetSymbolPropertiesList(Market.Bybit));
+    }
+
+    /// <summary>
+    /// Maps the Bybit market ticker of every crypto future in the given symbol properties to its Lean ticker
+    /// </summary>
+    /// <param name="symbolProperties">The symbol properties database entries</param>
+    /// <returns>The Lean ticker keyed by the Bybit market ticker</returns>
+    public static Dictionary<string, string> GetLeanTickersByMarketTicker(
+        IEnumerable<KeyValuePair<SecurityDatabaseKey, SymbolProperties>> symbolProperties)
+    {
+        return symbolProperties
+            .Where(x => x.Key.Market == Market.Bybit && x.Key.SecurityType == SecurityType.CryptoFuture &&
+                !string.IsNullOrWhiteSpace(x.Value.MarketTicker))
+            .GroupBy(x => x.Value.MarketTicker)
+            .ToDictionary(x => x.Key, x => x.First().Key.Symbol);
+    }
+
+    /// <summary>
+    /// Gets the Lean ticker of a Bybit perpetual future, which names its funding rate file
+    /// </summary>
+    /// <param name="exchangeSymbol">The Bybit symbol, e.g. 1000BONKUSDT</param>
+    /// <param name="leanTickersByMarketTicker">The Lean ticker keyed by the Bybit market ticker</param>
+    /// <returns>The Lean ticker, e.g. BONKUSDT</returns>
+    public static string GetLeanTicker(string exchangeSymbol, IReadOnlyDictionary<string, string> leanTickersByMarketTicker)
+    {
+        if (leanTickersByMarketTicker.TryGetValue(exchangeSymbol, out var leanTicker))
+        {
+            return leanTicker;
+        }
+
+        return GetLegacyFileName(exchangeSymbol);
+    }
+
+    /// <summary>
+    /// Gets the name the funding rate file had before files were named by Lean ticker
+    /// </summary>
+    private static string GetLegacyFileName(string exchangeSymbol)
+    {
+        // USDC pairs end with PERP instead of USDC, e.g. BTCPERP; PERPUSDT is its own contract
+        return exchangeSymbol.EndsWith("PERP", StringComparison.InvariantCulture)
+            ? exchangeSymbol[..^"PERP".Length] + "USDC"
+            : exchangeSymbol;
     }
 
     private IEnumerable<BybitFundingRate> GetData(DateTime date, HttpClient client)
@@ -150,16 +215,23 @@ public class BybitFundingRateDownloader : IDisposable
     }
 
     /// <summary>
-    /// Saves contents to disk, deleting existing zip files
+    /// Saves the rates under the Lean ticker, merged with the existing file of the symbol
     /// </summary>
     /// <param name="destinationFolder">Final destination of the data</param>
-    /// <param name="name">file name</param>
+    /// <param name="existingFolder">Folder of the existing data</param>
+    /// <param name="exchangeSymbol">The Bybit symbol, whose legacy file holds the history saved before files were named by Lean ticker</param>
+    /// <param name="leanTicker">The Lean ticker, which names the file</param>
     /// <param name="contents">Contents to write</param>
-    private void SaveContentToFile(string destinationFolder, string name, Dictionary<DateTime, decimal> contents)
+    public static void SaveContentToFile(string destinationFolder, string existingFolder, string exchangeSymbol,
+        string leanTicker, Dictionary<DateTime, decimal> contents)
     {
-        name = name.ToLowerInvariant();
+        var name = leanTicker.ToLowerInvariant();
         var finalPath = Path.Combine(destinationFolder, $"{name}.csv");
-        var existingPath = Path.Combine(_existingInDataFolder, $"{name}.csv");
+        var existingPath = Path.Combine(existingFolder, $"{name}.csv");
+        if (!File.Exists(existingPath))
+        {
+            existingPath = Path.Combine(existingFolder, $"{GetLegacyFileName(exchangeSymbol).ToLowerInvariant()}.csv");
+        }
 
         if (File.Exists(existingPath))
         {
@@ -188,7 +260,7 @@ public class BybitFundingRateDownloader : IDisposable
         }
 
         var finalLines = contents.OrderBy(x => x.Key)
-            .Select(x => $"{x.Key:yyyyMMdd HH:mm:ss},{x.Value.ToStringInvariant()}").ToList();
+            .Select(x => $"{x.Key.ToStringInvariant("yyyyMMdd HH:mm:ss")},{x.Value.ToStringInvariant()}").ToList();
 
         var tempPath = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid()}.tmp");
         File.WriteAllLines(tempPath, finalLines);
@@ -229,6 +301,16 @@ public class BybitFundingRateDownloader : IDisposable
 
             nextPageCursor = response.Result.NextPageCursor;
         } while (!string.IsNullOrEmpty(nextPageCursor) && pageCursor != nextPageCursor);
+    }
+
+    /// <summary>
+    /// Symbol properties database read from a given csv file
+    /// </summary>
+    private class FileSymbolPropertiesDatabase : SymbolPropertiesDatabase
+    {
+        public FileSymbolPropertiesDatabase(string file) : base(file)
+        {
+        }
     }
 
     /// <summary>
