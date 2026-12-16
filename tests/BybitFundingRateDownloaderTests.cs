@@ -16,6 +16,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 using NUnit.Framework;
 using QuantConnect.Securities;
 
@@ -61,6 +62,7 @@ namespace QuantConnect.DataProcessing.Tests
         [TestCase("1000BONKPERP", "1000BONKUSDC")]
         [TestCase("NEWCOINUSDT", "NEWCOINUSDT")]
         [TestCase("1000SHIBUSDT", "1000SHIBUSDT")]
+        [TestCase("PERPUSDT", "PERPUSDT")]
         [TestCase("1000PEPEUSDT", "1000PEPEUSDT")]
         public void MapsTheExchangeSymbolToTheLeanTicker(string exchangeSymbol, string expectedLeanTicker)
         {
@@ -68,6 +70,59 @@ namespace QuantConnect.DataProcessing.Tests
         }
 
         [Test]
+        public void KeepsTheBybitNamingWhenThereIsNoSymbolPropertiesDatabase()
+        {
+            var leanTickersByMarketTicker = BybitFundingRateDownloader.LoadLeanTickersByMarketTicker(
+                Path.Combine(_folder, "symbol-properties", "symbol-properties-database.csv"));
+
+            Assert.AreEqual(0, leanTickersByMarketTicker.Count);
+            Assert.AreEqual("1000BONKUSDT", BybitFundingRateDownloader.GetLeanTicker("1000BONKUSDT", leanTickersByMarketTicker));
+            Assert.AreEqual("BTCUSDC", BybitFundingRateDownloader.GetLeanTicker("BTCPERP", leanTickersByMarketTicker));
+        }
+
+        [Test]
+        public void LoadsTheBybitCryptoFutureMarketTickersFromTheSymbolPropertiesDatabase()
+        {
+            var file = WriteSymbolPropertiesDatabase(
+                "bybit,BONKUSDT,cryptofuture,BONKUSDT,USDT,1,0.000001,100,1000BONKUSDT,100",
+                "bybit,BTCUSDT,cryptofuture,BTCUSDT,USDT,1,0.1,0.001,BTCUSDT,0.001",
+                "bybit,SHIBUSDT,crypto,SHIBUSDT,USDT,1,0.000001,1,1000SHIBUSDT,1");
+
+            var leanTickersByMarketTicker = BybitFundingRateDownloader.LoadLeanTickersByMarketTicker(file);
+
+            Assert.AreEqual("BONKUSDT", BybitFundingRateDownloader.GetLeanTicker("1000BONKUSDT", leanTickersByMarketTicker));
+            Assert.AreEqual("BTCUSDT", BybitFundingRateDownloader.GetLeanTicker("BTCUSDT", leanTickersByMarketTicker));
+            Assert.AreEqual("1000SHIBUSDT", BybitFundingRateDownloader.GetLeanTicker("1000SHIBUSDT", leanTickersByMarketTicker));
+        }
+
+        [Test]
+        public void AMalformedSymbolPropertiesDatabaseIsNotIgnored()
+        {
+            // a row cut short, without its contract multiplier, tick and lot size
+            var file = WriteSymbolPropertiesDatabase("bybit,BONKUSDT,cryptofuture,BONKUSDT,USDT");
+
+            Assert.Catch(() => BybitFundingRateDownloader.LoadLeanTickersByMarketTicker(file));
+        }
+
+        [Test]
+        [SetCulture("th-TH")]
+        public void APerpUsdtContractNeverImportsTheUsdcUsdtFile()
+        {
+            File.WriteAllLines(Path.Combine(_folder, "existing", "usdcusdt.csv"), new[]
+            {
+                "20231201 00:00:00,0.0001"
+            });
+
+            Save("PERPUSDT", new DateTime(2023, 12, 1, 8, 0, 0), 0.0002m);
+
+            CollectionAssert.AreEqual(new[]
+            {
+                "20231201 08:00:00,0.0002"
+            }, File.ReadAllLines(Path.Combine(_folder, "output", "perpusdt.csv")));
+        }
+
+        [Test]
+        [SetCulture("th-TH")]
         public void SavesUnderTheLeanTickerAndKeepsTheHistoryOfTheExchangeSymbolFile()
         {
             File.WriteAllLines(Path.Combine(_folder, "existing", "1000bonkusdt.csv"), new[]
@@ -88,6 +143,7 @@ namespace QuantConnect.DataProcessing.Tests
         }
 
         [Test]
+        [SetCulture("th-TH")]
         public void KeepsTheHistoryOfAUsdcPerpetualSavedWithUsdcInsteadOfPerp()
         {
             File.WriteAllLines(Path.Combine(_folder, "existing", "1000pepeusdc.csv"), new[]
@@ -105,6 +161,7 @@ namespace QuantConnect.DataProcessing.Tests
         }
 
         [Test]
+        [SetCulture("th-TH")]
         public void PrefersTheLeanTickerFileOverTheExchangeSymbolFile()
         {
             File.WriteAllLines(Path.Combine(_folder, "existing", "bonkusdt.csv"), new[]
@@ -128,6 +185,7 @@ namespace QuantConnect.DataProcessing.Tests
         }
 
         [Test]
+        [SetCulture("th-TH")]
         public void NewRatesReplaceExistingRatesOfTheSameTime()
         {
             File.WriteAllLines(Path.Combine(_folder, "existing", "btcusdt.csv"), new[]
@@ -153,6 +211,15 @@ namespace QuantConnect.DataProcessing.Tests
                 exchangeSymbol,
                 BybitFundingRateDownloader.GetLeanTicker(exchangeSymbol, LeanTickersByMarketTicker),
                 new Dictionary<DateTime, decimal> { [time] = rate });
+        }
+
+        private string WriteSymbolPropertiesDatabase(params string[] rows)
+        {
+            var directory = Path.Combine(_folder, "symbol-properties");
+            Directory.CreateDirectory(directory);
+            var file = Path.Combine(directory, "symbol-properties-database.csv");
+            File.WriteAllLines(file, new[] { "market,symbol,type,description,quote_currency,contract_multiplier,minimum_price_variation,lot_size,market_ticker,minimum_order_size,price_magnifier,strike_multiplier" }.Concat(rows));
+            return file;
         }
 
         private static KeyValuePair<SecurityDatabaseKey, SymbolProperties> Entry(string market, string ticker,

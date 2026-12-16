@@ -66,8 +66,8 @@ public class BybitFundingRateDownloader : IDisposable
 
         Directory.CreateDirectory(_destinationFolder);
 
-        _leanTickersByMarketTicker = GetLeanTickersByMarketTicker(
-            SymbolPropertiesDatabase.FromDataFolder().GetSymbolPropertiesList(Market.Bybit));
+        _leanTickersByMarketTicker = LoadLeanTickersByMarketTicker(
+            Path.Combine(Globals.GetDataFolderPath("symbol-properties"), "symbol-properties-database.csv"));
 
         _perpetualFuturesExchangeInfos = GetExchangeInfo()
             .Where(x => x.ContractType.EndsWith("Perpetual", StringComparison.InvariantCultureIgnoreCase))
@@ -110,6 +110,23 @@ public class BybitFundingRateDownloader : IDisposable
     }
 
     /// <summary>
+    /// Loads the Lean ticker of every Bybit crypto future keyed by its Bybit market ticker from the symbol properties database.
+    /// Without the database file, files keep the Bybit naming
+    /// </summary>
+    /// <param name="symbolPropertiesFile">Path of the symbol properties database csv file</param>
+    /// <returns>The Lean ticker keyed by the Bybit market ticker, empty when the file does not exist</returns>
+    public static Dictionary<string, string> LoadLeanTickersByMarketTicker(string symbolPropertiesFile)
+    {
+        if (!File.Exists(symbolPropertiesFile))
+        {
+            Log.Error($"BybitFundingRateDownloader.LoadLeanTickersByMarketTicker(): symbol properties database not found at {symbolPropertiesFile}. Files are saved under the Bybit symbol.");
+            return new Dictionary<string, string>();
+        }
+
+        return GetLeanTickersByMarketTicker(new FileSymbolPropertiesDatabase(symbolPropertiesFile).GetSymbolPropertiesList(Market.Bybit));
+    }
+
+    /// <summary>
     /// Maps the Bybit market ticker of every crypto future in the given symbol properties to its Lean ticker
     /// </summary>
     /// <param name="symbolProperties">The symbol properties database entries</param>
@@ -145,8 +162,10 @@ public class BybitFundingRateDownloader : IDisposable
     /// </summary>
     private static string GetLegacyFileName(string exchangeSymbol)
     {
-        // USDC pairs have PERP in the name instead of USDC
-        return exchangeSymbol.Replace("PERP", "USDC");
+        // USDC pairs end with PERP instead of USDC, e.g. BTCPERP; PERPUSDT is its own contract
+        return exchangeSymbol.EndsWith("PERP", StringComparison.InvariantCulture)
+            ? exchangeSymbol[..^"PERP".Length] + "USDC"
+            : exchangeSymbol;
     }
 
     private IEnumerable<BybitFundingRate> GetData(DateTime date, HttpClient client)
@@ -241,7 +260,7 @@ public class BybitFundingRateDownloader : IDisposable
         }
 
         var finalLines = contents.OrderBy(x => x.Key)
-            .Select(x => $"{x.Key:yyyyMMdd HH:mm:ss},{x.Value.ToStringInvariant()}").ToList();
+            .Select(x => $"{x.Key.ToStringInvariant("yyyyMMdd HH:mm:ss")},{x.Value.ToStringInvariant()}").ToList();
 
         var tempPath = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid()}.tmp");
         File.WriteAllLines(tempPath, finalLines);
@@ -282,6 +301,16 @@ public class BybitFundingRateDownloader : IDisposable
 
             nextPageCursor = response.Result.NextPageCursor;
         } while (!string.IsNullOrEmpty(nextPageCursor) && pageCursor != nextPageCursor);
+    }
+
+    /// <summary>
+    /// Symbol properties database read from a given csv file
+    /// </summary>
+    private class FileSymbolPropertiesDatabase : SymbolPropertiesDatabase
+    {
+        public FileSymbolPropertiesDatabase(string file) : base(file)
+        {
+        }
     }
 
     /// <summary>
